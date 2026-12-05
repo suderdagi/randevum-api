@@ -61,6 +61,18 @@ describe('booking', () => {
     await book(slot(-1, 10)).expect(400); // in the past
   });
 
+  it('does not offer slots that are too far ahead to book', async () => {
+    const { business, service, book } = await setup();
+    const startsAt = slot(61, 10);
+
+    const availability = await api()
+      .get(`/api/v1/businesses/${business.id}/availability?serviceId=${service.id}&date=${startsAt.slice(0, 10)}`)
+      .expect(200);
+
+    expect(availability.body.slots).toEqual([]);
+    await book(startsAt).expect(400);
+  });
+
   it('does not let owners book appointments', async () => {
     const { owner, book } = await setup();
     await book(slot(1, 11), owner).expect(403);

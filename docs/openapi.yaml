@@ -297,6 +297,7 @@ paths:
     get:
       tags: [Appointments]
       summary: Free time slots for a service on a day
+      description: Only returns slots that can still be booked, in the future and at most 60 days ahead.
       parameters:
         - { $ref: '#/components/parameters/Id' }
         - { name: serviceId, in: query, required: true, schema: { type: integer } }

@@ -4,7 +4,7 @@ import { pool, withTransaction } from '../../db/pool.js';
 import { badRequest, conflict, forbidden, notFound } from '../../lib/errors.js';
 import { toOffset } from '../../lib/validation.js';
 import { getOwnedBusiness } from '../businesses/business.service.js';
-import { availableSlots, isWithinWorkingHours, type WorkingDay } from './availability.js';
+import { availableSlots, isWithinWorkingHours, MAX_DAYS_AHEAD, type WorkingDay } from './availability.js';
 import { canTransition } from './transitions.js';
 import type {
   AppointmentStatus,
@@ -12,8 +12,6 @@ import type {
   createAppointmentSchema,
   myAppointmentsQuery,
 } from './appointment.schemas.js';
-
-const MAX_DAYS_AHEAD = 60;
 
 const APPOINTMENT_COLUMNS = `
   a.id, a.business_id AS "businessId", a.service_id AS "serviceId", a.customer_id AS "customerId",

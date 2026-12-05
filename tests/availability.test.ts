@@ -34,6 +34,16 @@ describe('availableSlots', () => {
     expect(slots).toEqual(['2026-12-01T10:15:00.000+03:00', '2026-12-01T10:30:00.000+03:00']);
   });
 
+  it('stops at the end of the booking window', () => {
+    // Bookings are allowed at most 60 days ahead, so 2026-07-31 10:05 is the latest possible start
+    const now = new Date('2026-06-01T07:05:00Z'); // 10:05 in Istanbul
+    const lastDay = availableSlots({ date: '2026-07-31', timezone: tz, hours, durationMinutes: 30, busy: [], now });
+    const tooFar = availableSlots({ date: '2026-08-01', timezone: tz, hours, durationMinutes: 30, busy: [], now });
+
+    expect(lastDay.at(-1)).toBe('2026-07-31T10:00:00.000+03:00');
+    expect(tooFar).toEqual([]);
+  });
+
   it('returns nothing on a closed day', () => {
     expect(availableSlots({ date: '2026-12-01', timezone: tz, hours: null, durationMinutes: 30, busy: [] })).toEqual([]);
   });

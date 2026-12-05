@@ -7,7 +7,7 @@ REST API for booking appointments at small businesses such as barbers, beauty sa
 ## Features
 
 - **Two roles:** customers book appointments, owners manage businesses, services and working hours
-- **Availability:** free slots for a service on a given day, calculated from working hours and existing bookings
+- **Availability:** free slots for a service on a given day, calculated from working hours and existing bookings; only slots that can really be booked are returned (in the future, at most 60 days ahead)
 - **No double bookings:** a PostgreSQL exclusion constraint guarantees that two bookings never overlap, even when requests arrive at the same moment
 - **Appointment lifecycle:** `pending → confirmed → completed`, or `cancelled`; customers can only cancel until the business's cancellation deadline
 - **Auth:** short-lived access tokens (15 min) and refresh tokens with rotation and reuse detection
@@ -137,7 +137,7 @@ PostgreSQL rejects any active appointment that overlaps another one of the same 
 npm test
 ```
 
-35 tests: unit tests for slot calculation, status transitions and slugs, a logging test (access tokens never appear in request logs), plus integration tests that run the real Express app against PostgreSQL with Supertest (auth, permissions, booking, concurrency, cancellation rules). Tests use a separate database (`TEST_DATABASE_URL`, default `randevum_test`) that is reset before each run.
+37 tests: unit tests for slot calculation, status transitions and slugs, a logging test (access tokens never appear in request logs), plus integration tests that run the real Express app against PostgreSQL with Supertest (auth, permissions, booking, concurrency, cancellation rules). Tests use a separate database (`TEST_DATABASE_URL`, default `randevum_test`) that is reset before each run.
 
 CI runs lint, type check, tests and build on every push.
 
