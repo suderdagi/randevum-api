@@ -8,6 +8,7 @@ REST API for booking appointments at small businesses such as barbers, beauty sa
 
 - **Two roles:** customers book appointments, owners manage businesses, services and working hours
 - **Availability:** free slots for a service on a given day, calculated from working hours and existing bookings; only slots that can really be booked are returned (in the future, at most 60 days ahead)
+- **Holidays and special hours:** owners can close on a given date (e.g. a bayram) or open with different hours (e.g. half day on arife); availability and booking follow these instead of the weekly hours
 - **No double bookings:** a PostgreSQL exclusion constraint guarantees that two bookings never overlap, even when requests arrive at the same moment
 - **Appointment lifecycle:** `pending → confirmed → completed`, or `cancelled`; customers can only cancel until the business's cancellation deadline
 - **Auth:** short-lived access tokens (15 min) and refresh tokens with rotation and reuse detection
@@ -55,6 +56,12 @@ curl -X POST localhost:4000/api/v1/appointments \
   -d '{"serviceId":1,"startsAt":"2026-12-01T09:00:00+03:00"}'
 
 # Booking the same slot again returns 409 { "error": { "code": "SLOT_TAKEN", ... } }
+
+# 4. As the owner, close business 1 on New Year's Day
+curl -X PUT localhost:4000/api/v1/businesses/1/special-days/2027-01-01 \
+  -H "Authorization: Bearer $OWNER_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"closed":true,"note":"Yılbaşı"}'
+# Or open with different hours: {"closed":false,"opensAt":"09:00","closesAt":"13:00"}
 ```
 
 ## Endpoints
@@ -66,10 +73,12 @@ curl -X POST localhost:4000/api/v1/appointments \
 | GET | `/api/v1/businesses?city=&category=&q=&page=&limit=` | everyone |
 | GET | `/api/v1/businesses/:id` | everyone |
 | GET | `/api/v1/businesses/:id/availability?serviceId=&date=` | everyone |
+| GET | `/api/v1/businesses/:id/special-days?from=&to=` | everyone |
 | POST | `/api/v1/businesses` | owner |
 | GET | `/api/v1/businesses/mine` | owner |
 | PATCH | `/api/v1/businesses/:id` | owner of the business |
 | PUT | `/api/v1/businesses/:id/working-hours` | owner of the business |
+| PUT / DELETE | `/api/v1/businesses/:id/special-days/:date` | owner of the business |
 | POST | `/api/v1/businesses/:id/services` | owner of the business |
 | GET | `/api/v1/businesses/:id/appointments?date=&status=` | owner of the business |
 | PATCH / DELETE | `/api/v1/services/:id` | owner of the service |
@@ -96,13 +105,14 @@ src/
 │   ├── pool.ts                # pg pool + transaction helper
 │   ├── migrate.ts             # tiny migration runner (schema_migrations table)
 │   ├── seed.ts
-│   └── migrations/001_init.sql
+│   └── migrations/            # 001_init.sql, 002_special_days.sql
 ├── middleware/                # authentication, role checks, error handler
 ├── lib/                       # errors, validation, slugs, logger
 └── modules/
     ├── auth/                  # register, login, token rotation
     ├── businesses/
     ├── services/
+    ├── special-days/          # holidays and one-off opening hours
     └── appointments/
         ├── availability.ts    # slot calculation (pure functions, unit tested)
         ├── transitions.ts     # who can change which status
@@ -123,6 +133,8 @@ EXCLUDE USING gist (business_id WITH =, tstzrange(starts_at, ends_at) WITH &&)
 
 PostgreSQL rejects any active appointment that overlaps another one of the same business. The error handler turns that into `409 SLOT_TAKEN`. A test fires five simultaneous requests for the same slot and checks that exactly one succeeds. Cancelled appointments are excluded from the constraint, so a cancelled slot can be booked again.
 
+**Special days can't hide existing bookings.** When an owner closes a day or shortens its hours, active appointments that would end up outside the new hours make the request fail with `409 APPOINTMENTS_EXIST` (their ids are in `details`). The owner has to cancel them first, so no customer is left with a booking on a closed day. Checking first and saving afterwards has the same race as booking: a customer could book between the two steps. So bookings take a shared lock on the business row (`FOR SHARE`) and changes to a day take an exclusive one (`FOR UPDATE`). Bookings still don't wait for each other, but a booking and a change for the same business run one after the other. A test sends both at the same moment and checks that only one of them succeeds.
+
 **Raw SQL instead of an ORM.** The queries here (range overlaps, `json_agg` for nested data, window functions for pagination counts) are easier to write and read in SQL. All values are passed as parameters; the few dynamic column names in `UPDATE` statements come from a fixed whitelist.
 
 **Refresh token rotation.** Refresh tokens are random strings stored only as SHA-256 hashes. Each one can be used once. If an already used token comes back, someone may have stolen it, so all sessions of that user are revoked.
@@ -137,7 +149,7 @@ PostgreSQL rejects any active appointment that overlaps another one of the same 
 npm test
 ```
 
-37 tests: unit tests for slot calculation, status transitions and slugs, a logging test (access tokens never appear in request logs), plus integration tests that run the real Express app against PostgreSQL with Supertest (auth, permissions, booking, concurrency, cancellation rules). Tests use a separate database (`TEST_DATABASE_URL`, default `randevum_test`) that is reset before each run.
+48 tests: unit tests for slot calculation, opening hours, status transitions and slugs, a logging test (access tokens never appear in request logs), plus integration tests that run the real Express app against PostgreSQL with Supertest (auth, permissions, booking, special days, concurrency, cancellation rules). Tests use a separate database (`TEST_DATABASE_URL`, default `randevum_test`) that is reset before each run.
 
 CI runs lint, type check, tests and build on every push.
 
@@ -145,4 +157,3 @@ CI runs lint, type check, tests and build on every push.
 
 - Multiple staff members per business, each with their own calendar
 - SMS / e-mail reminders before appointments (job queue)
-- Holidays and one-off closed days

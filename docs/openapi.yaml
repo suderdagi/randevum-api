@@ -97,6 +97,29 @@ components:
         workingHours:
           type: array
           items: { $ref: '#/components/schemas/WorkingHour' }
+    SpecialDay:
+      type: object
+      properties:
+        date: { type: string, format: date, example: '2027-01-01' }
+        closed: { type: boolean }
+        opensAt: { type: string, nullable: true, example: '09:00' }
+        closesAt: { type: string, nullable: true, example: '13:00' }
+        note: { type: string, nullable: true, example: Yılbaşı }
+    SpecialDayInput:
+      description: Either closed all day, or open with hours that replace the weekly ones on that date.
+      oneOf:
+        - type: object
+          required: [closed]
+          properties:
+            closed: { type: boolean, enum: [true] }
+            note: { type: string, maxLength: 200 }
+        - type: object
+          required: [closed, opensAt, closesAt]
+          properties:
+            closed: { type: boolean, enum: [false] }
+            opensAt: { type: string, example: '09:00' }
+            closesAt: { type: string, example: '13:00' }
+            note: { type: string, maxLength: 200 }
     Appointment:
       type: object
       properties:
@@ -293,6 +316,64 @@ paths:
       responses:
         '200': { description: Updated }
 
+  /businesses/{id}/special-days:
+    get:
+      tags: [Businesses]
+      summary: Holidays and days with different opening hours
+      description: Without `from`, only days from today on are listed (today in the business's timezone).
+      parameters:
+        - { $ref: '#/components/parameters/Id' }
+        - { name: from, in: query, schema: { type: string, format: date } }
+        - { name: to, in: query, schema: { type: string, format: date } }
+      responses:
+        '200':
+          description: Special days in date order
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/SpecialDay' }
+        '404': { $ref: '#/components/responses/Error' }
+
+  /businesses/{id}/special-days/{date}:
+    parameters:
+      - { $ref: '#/components/parameters/Id' }
+      - { name: date, in: path, required: true, schema: { type: string, format: date, example: '2027-01-01' } }
+    put:
+      tags: [Businesses]
+      summary: Close the business on a date or set different hours for it (owner)
+      description: |
+        Setting the same date again replaces it. Only today or later can be changed.
+        Fails with 409 `APPOINTMENTS_EXIST` if active appointments would end up outside the new hours;
+        their ids are in `details.appointmentIds`.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SpecialDayInput' }
+            examples:
+              closed: { value: { closed: true, note: Yılbaşı } }
+              halfDay: { value: { closed: false, opensAt: '09:00', closesAt: '13:00', note: Arife } }
+      responses:
+        '200':
+          description: Saved
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SpecialDay' }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+    delete:
+      tags: [Businesses]
+      summary: Remove a special day so the weekly hours apply again (owner)
+      description: Fails with 409 `APPOINTMENTS_EXIST` if active appointments would end up outside the weekly hours.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '204': { description: Removed }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+
   /businesses/{id}/availability:
     get:
       tags: [Appointments]
@@ -311,6 +392,7 @@ paths:
                 date: '2026-12-01'
                 timezone: Europe/Istanbul
                 durationMinutes: 30
+                specialDay: null
                 slots: ['2026-12-01T09:00:00.000+03:00', '2026-12-01T09:15:00.000+03:00']
 
   /businesses/{id}/services:
