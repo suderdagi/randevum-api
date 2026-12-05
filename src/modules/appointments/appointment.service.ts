@@ -4,7 +4,8 @@ import { pool, withTransaction } from '../../db/pool.js';
 import { badRequest, conflict, forbidden, notFound } from '../../lib/errors.js';
 import { toOffset } from '../../lib/validation.js';
 import { getOwnedBusiness } from '../businesses/business.service.js';
-import { availableSlots, isWithinWorkingHours, MAX_DAYS_AHEAD, type WorkingDay } from './availability.js';
+import { loadOpeningHours } from '../special-days/special-day.service.js';
+import { availableSlots, isWithinWorkingHours, MAX_DAYS_AHEAD } from './availability.js';
 import { canTransition } from './transitions.js';
 import type {
   AppointmentStatus,
@@ -38,15 +39,6 @@ async function loadService(serviceId: number): Promise<ServiceWithBusiness> {
   return rows[0];
 }
 
-async function loadWorkingDay(businessId: number, weekday: number): Promise<WorkingDay | null> {
-  const { rows } = await pool.query<WorkingDay>(
-    `SELECT opens_at::text AS "opensAt", closes_at::text AS "closesAt"
-     FROM working_hours WHERE business_id = $1 AND weekday = $2`,
-    [businessId, weekday]
-  );
-  return rows[0] ?? null;
-}
-
 export async function getAvailability(businessId: number, serviceId: number, date: string) {
   const service = await loadService(serviceId);
   if (service.businessId !== businessId) throw notFound('Service');
@@ -54,7 +46,7 @@ export async function getAvailability(businessId: number, serviceId: number, dat
   const day = DateTime.fromISO(date, { zone: service.timezone });
   if (!day.isValid) throw badRequest('Invalid date');
 
-  const hours = await loadWorkingDay(businessId, day.weekday);
+  const { hours, specialDay } = await loadOpeningHours(pool, businessId, day);
   const { rows: busy } = await pool.query<{ start: Date; end: Date }>(
     `SELECT starts_at AS start, ends_at AS "end" FROM appointments
      WHERE business_id = $1 AND status IN ('pending', 'confirmed')
@@ -66,6 +58,7 @@ export async function getAvailability(businessId: number, serviceId: number, dat
     date,
     timezone: service.timezone,
     durationMinutes: service.durationMinutes,
+    specialDay, // null on a normal day; lets clients show e.g. "closed for the holiday"
     slots: availableSlots({ date, timezone: service.timezone, hours, durationMinutes: service.durationMinutes, busy }),
   };
 }
@@ -80,21 +73,28 @@ export async function createAppointment(customerId: number, input: z.infer<typeo
     throw badRequest(`Appointments can be booked at most ${MAX_DAYS_AHEAD} days ahead`);
   }
 
-  const hours = await loadWorkingDay(service.businessId, start.weekday);
-  if (!isWithinWorkingHours(start, service.durationMinutes, hours)) {
-    throw badRequest('Selected time is outside working hours or not a valid slot', { code: 'INVALID_SLOT' });
-  }
-
   const end = start.plus({ minutes: service.durationMinutes });
 
-  // Overlaps are rejected by the appointments_no_overlap constraint (mapped to 409 SLOT_TAKEN)
-  const { rows } = await pool.query<{ id: number }>(
-    `INSERT INTO appointments (business_id, service_id, customer_id, starts_at, ends_at, note)
-     VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
-    [service.businessId, service.serviceId, customerId, start.toJSDate(), end.toJSDate(), input.note ?? null]
-  );
+  const id = await withTransaction(async (client) => {
+    // Shared lock on the business: bookings don't wait for each other, but they can't run while
+    // the owner is changing the hours of a day (special-day.service.ts takes an exclusive lock)
+    await client.query('SELECT 1 FROM businesses WHERE id = $1 FOR SHARE', [service.businessId]);
 
-  return getAppointment(rows[0].id);
+    const { hours } = await loadOpeningHours(client, service.businessId, start);
+    if (!isWithinWorkingHours(start, service.durationMinutes, hours)) {
+      throw badRequest('Selected time is outside working hours or not a valid slot', { code: 'INVALID_SLOT' });
+    }
+
+    // Overlaps are rejected by the appointments_no_overlap constraint (mapped to 409 SLOT_TAKEN)
+    const { rows } = await client.query<{ id: number }>(
+      `INSERT INTO appointments (business_id, service_id, customer_id, starts_at, ends_at, note)
+       VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
+      [service.businessId, service.serviceId, customerId, start.toJSDate(), end.toJSDate(), input.note ?? null]
+    );
+    return rows[0].id;
+  });
+
+  return getAppointment(id);
 }
 
 async function getAppointment(id: number) {

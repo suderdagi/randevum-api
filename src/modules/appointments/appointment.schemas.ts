@@ -1,7 +1,5 @@
 import { z } from 'zod';
-import { pagination } from '../../lib/validation.js';
-
-const isoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD format');
+import { isoDate, pagination } from '../../lib/validation.js';
 
 export const STATUSES = ['pending', 'confirmed', 'cancelled', 'completed'] as const;
 export type AppointmentStatus = (typeof STATUSES)[number];

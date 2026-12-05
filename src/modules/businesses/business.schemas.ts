@@ -1,16 +1,14 @@
 import { z } from 'zod';
 import { IANAZone } from 'luxon';
-import { pagination } from '../../lib/validation.js';
-
-const time = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Use HH:mm format');
+import { pagination, timeOfDay } from '../../lib/validation.js';
 
 export const workingHoursSchema = z
   .array(
     z
       .object({
         weekday: z.number().int().min(1).max(7),
-        opensAt: time,
-        closesAt: time,
+        opensAt: timeOfDay,
+        closesAt: timeOfDay,
       })
       .refine((h) => h.opensAt < h.closesAt, { message: 'opensAt must be before closesAt' })
   )

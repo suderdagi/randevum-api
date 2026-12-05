@@ -12,6 +12,8 @@ import { createServiceSchema } from '../services/service.schemas.js';
 import * as services from '../services/service.service.js';
 import { availabilityQuery, businessAppointmentsQuery } from '../appointments/appointment.schemas.js';
 import * as appointments from '../appointments/appointment.service.js';
+import { specialDayParams, specialDaySchema, specialDaysQuery } from '../special-days/special-day.schemas.js';
+import * as specialDays from '../special-days/special-day.service.js';
 
 export const businessRouter = Router();
 
@@ -35,6 +37,11 @@ businessRouter.get('/:id/availability', async (req, res) => {
   res.json(await appointments.getAvailability(id, serviceId, date));
 });
 
+businessRouter.get('/:id/special-days', async (req, res) => {
+  const { id } = parse(idParam, req.params);
+  res.json(await specialDays.listSpecialDays(id, parse(specialDaysQuery, req.query)));
+});
+
 // Owner only
 businessRouter.post('/', authenticate, requireRole('owner'), async (req, res) => {
   const input = parse(createBusinessSchema, req.body);
@@ -51,6 +58,19 @@ businessRouter.put('/:id/working-hours', authenticate, requireRole('owner'), asy
   const { id } = parse(idParam, req.params);
   const hours = parse(workingHoursSchema, req.body);
   res.json(await businesses.setWorkingHours(id, currentUser(req).id, hours));
+});
+
+// The date is part of the URL, so setting the same day twice updates it instead of adding a copy
+businessRouter.put('/:id/special-days/:date', authenticate, requireRole('owner'), async (req, res) => {
+  const { id, date } = parse(specialDayParams, req.params);
+  const input = parse(specialDaySchema, req.body);
+  res.json(await specialDays.setSpecialDay(id, currentUser(req).id, date, input));
+});
+
+businessRouter.delete('/:id/special-days/:date', authenticate, requireRole('owner'), async (req, res) => {
+  const { id, date } = parse(specialDayParams, req.params);
+  await specialDays.deleteSpecialDay(id, currentUser(req).id, date);
+  res.status(204).end();
 });
 
 businessRouter.post('/:id/services', authenticate, requireRole('owner'), async (req, res) => {

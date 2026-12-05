@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { DateTime } from 'luxon';
-import { availableSlots, isWithinWorkingHours } from '../src/modules/appointments/availability.js';
+import { availableSlots, isWithinWorkingHours, openingHours } from '../src/modules/appointments/availability.js';
 
 const tz = 'Europe/Istanbul';
 const hours = { opensAt: '09:00:00', closesAt: '11:00:00' };
@@ -71,5 +71,23 @@ describe('isWithinWorkingHours', () => {
     expect(isWithinWorkingHours(at('10:45'), 30, hours)).toBe(false);
     expect(isWithinWorkingHours(at('08:45'), 30, hours)).toBe(false);
     expect(isWithinWorkingHours(at('09:10'), 30, hours)).toBe(false);
+  });
+});
+
+describe('openingHours', () => {
+  const weekly = { opensAt: '09:00:00', closesAt: '18:00:00' };
+
+  it('uses the weekly hours when there is no special day', () => {
+    expect(openingHours(weekly, null)).toEqual(weekly);
+  });
+
+  it('is closed on a closed special day', () => {
+    expect(openingHours(weekly, { opensAt: null, closesAt: null })).toBeNull();
+  });
+
+  it('uses the special hours, even on a day that is normally closed', () => {
+    const special = { opensAt: '10:00', closesAt: '14:00' };
+    expect(openingHours(weekly, special)).toEqual(special);
+    expect(openingHours(null, special)).toEqual(special);
   });
 });

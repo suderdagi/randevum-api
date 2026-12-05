@@ -1,8 +1,14 @@
 import { DateTime, Interval } from 'luxon';
 
 export interface WorkingDay {
-  opensAt: string; // "09:00:00"
-  closesAt: string; // "18:30:00"
+  opensAt: string; // "09:00" or "09:00:00"
+  closesAt: string; // "18:30" or "18:30:00"
+}
+
+/** Hours of a special day; both are null when the business is closed all day. */
+export interface SpecialHours {
+  opensAt: string | null;
+  closesAt: string | null;
 }
 
 export interface TimeRange {
@@ -14,6 +20,16 @@ export const SLOT_STEP_MINUTES = 15;
 
 /** Customers can book at most this many days ahead. */
 export const MAX_DAYS_AHEAD = 60;
+
+/**
+ * The hours that apply on a specific date. A special day replaces the weekly working hours of
+ * that date, so it can close a normal working day or open a day that is normally closed.
+ */
+export function openingHours(weekly: WorkingDay | null, special: SpecialHours | null): WorkingDay | null {
+  if (!special) return weekly;
+  if (special.opensAt === null || special.closesAt === null) return null; // closed all day
+  return { opensAt: special.opensAt, closesAt: special.closesAt };
+}
 
 /** Working hours of a calendar day in the business's timezone, as a UTC interval. */
 export function workingInterval(date: string, timezone: string, hours: WorkingDay): Interval {

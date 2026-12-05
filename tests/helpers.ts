@@ -8,7 +8,7 @@ export const api = () => request(app);
 
 export async function resetDatabase() {
   await pool.query(
-    'TRUNCATE appointments, services, working_hours, businesses, refresh_tokens, users RESTART IDENTITY CASCADE'
+    'TRUNCATE appointments, special_days, services, working_hours, businesses, refresh_tokens, users RESTART IDENTITY CASCADE'
   );
 }
 
