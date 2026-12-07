@@ -3,7 +3,7 @@ import type { z } from 'zod';
 import { pool, withTransaction } from '../../db/pool.js';
 import { badRequest, conflict, forbidden, notFound } from '../../lib/errors.js';
 import { toOffset } from '../../lib/validation.js';
-import { lockForBooking } from '../businesses/business.locks.js';
+import { lockBusiness } from '../businesses/business.locks.js';
 import { getOwnedBusiness } from '../businesses/business.service.js';
 import { loadOpeningHours } from '../special-days/special-day.service.js';
 import { availableSlots, isWithinWorkingHours, MAX_DAYS_AHEAD } from './availability.js';
@@ -77,9 +77,8 @@ export async function createAppointment(customerId: number, input: z.infer<typeo
   const end = start.plus({ minutes: service.durationMinutes });
 
   const id = await withTransaction(async (client) => {
-    // Bookings don't wait for each other, but they can't run while the owner is changing the
-    // opening hours (see business.locks.ts)
-    await lockForBooking(client, service.businessId);
+    // Changes to one business's calendar take turns (see business.locks.ts)
+    await lockBusiness(client, service.businessId);
 
     const { hours } = await loadOpeningHours(client, service.businessId, start);
     if (!isWithinWorkingHours(start, service.durationMinutes, hours)) {

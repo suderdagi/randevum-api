@@ -5,7 +5,7 @@ import { conflict, forbidden, notFound } from '../../lib/errors.js';
 import { slugify } from '../../lib/slug.js';
 import { toOffset } from '../../lib/validation.js';
 import { appointmentsOutsideHours, type AppointmentTime } from '../appointments/availability.js';
-import { lockForHoursChange } from './business.locks.js';
+import { lockBusiness } from './business.locks.js';
 import type {
   createBusinessSchema,
   listBusinessesQuery,
@@ -134,7 +134,7 @@ async function assertBookingsFitWeeklyHours(
 export async function setWorkingHours(businessId: number, ownerId: number, hours: WorkingHoursInput) {
   await withTransaction(async (client) => {
     const business = await getOwnedBusiness(client, businessId, ownerId);
-    await lockForHoursChange(client, businessId); // no booking can slip in until we commit
+    await lockBusiness(client, businessId); // no booking can slip in until we commit
     await assertBookingsFitWeeklyHours(client, business, hours);
     await replaceWorkingHours(client, businessId, hours);
   });

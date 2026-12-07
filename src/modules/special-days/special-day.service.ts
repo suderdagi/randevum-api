@@ -8,7 +8,7 @@ import {
   type AppointmentTime,
   type WorkingDay,
 } from '../appointments/availability.js';
-import { lockForHoursChange } from '../businesses/business.locks.js';
+import { lockBusiness } from '../businesses/business.locks.js';
 import { getOwnedBusiness } from '../businesses/business.service.js';
 import type { specialDaySchema, specialDaysQuery } from './special-day.schemas.js';
 
@@ -114,7 +114,7 @@ export async function setSpecialDay(
   return withTransaction(async (client) => {
     const business = await getOwnedBusiness(client, businessId, ownerId);
     assertNotInPast(date, business.timezone);
-    await lockForHoursChange(client, businessId);
+    await lockBusiness(client, businessId);
 
     const hours = input.closed ? null : { opensAt: input.opensAt, closesAt: input.closesAt };
     await assertNoAppointmentsOutside(client, business, date, hours);
@@ -136,7 +136,7 @@ export async function deleteSpecialDay(businessId: number, ownerId: number, date
   await withTransaction(async (client) => {
     const business = await getOwnedBusiness(client, businessId, ownerId);
     assertNotInPast(date, business.timezone);
-    await lockForHoursChange(client, businessId);
+    await lockBusiness(client, businessId);
 
     if (!(await findSpecialDay(client, businessId, date))) throw notFound('Special day');
 

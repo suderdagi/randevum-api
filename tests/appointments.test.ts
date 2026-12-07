@@ -1,4 +1,5 @@
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
+import { lockBusiness } from '../src/modules/businesses/business.locks.js';
 import { api, createBusinessWithService, pool, registerUser, resetDatabase, slot } from './helpers.js';
 
 beforeEach(resetDatabase);
@@ -13,6 +14,19 @@ async function setup() {
       .set('Authorization', `Bearer ${user.token}`)
       .send({ serviceId: data.service.id, startsAt });
   return { ...data, customer, book };
+}
+
+/** Polls PostgreSQL's activity view for up to a second for a query that is waiting for a lock. */
+async function someoneWaitsForALock() {
+  for (let i = 0; i < 50; i++) {
+    const { rows } = await pool.query<{ waiting: number }>(
+      `SELECT count(*)::int AS waiting FROM pg_stat_activity
+       WHERE datname = current_database() AND wait_event_type = 'Lock'`
+    );
+    if (rows[0].waiting > 0) return true;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  return false;
 }
 
 describe('booking', () => {
@@ -50,6 +64,29 @@ describe('booking', () => {
     const statuses = results.map((r) => r.status).sort();
 
     expect(statuses).toEqual([201, 409, 409, 409, 409]);
+  });
+
+  it('makes bookings for the same business take turns', async () => {
+    const { business, book } = await setup();
+
+    // Another transaction holds the business lock, as a running booking would
+    const other = await pool.connect();
+    try {
+      await other.query('BEGIN');
+      await lockBusiness(other, business.id);
+
+      let done = false;
+      const booking = book(slot(1, 10)).then((res) => ((done = true), res));
+
+      // PostgreSQL shows the booking as waiting for a lock; it can't finish yet
+      expect(await someoneWaitsForALock()).toBe(true);
+      expect(done).toBe(false);
+
+      await other.query('COMMIT');
+      expect((await booking).status).toBe(201);
+    } finally {
+      other.release();
+    }
   });
 
   it('rejects slots outside working hours, unaligned times and past times', async () => {
