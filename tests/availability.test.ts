@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { DateTime } from 'luxon';
-import { availableSlots, isWithinWorkingHours, openingHours } from '../src/modules/appointments/availability.js';
+import {
+  appointmentsOutsideHours,
+  availableSlots,
+  isWithinWorkingHours,
+  openingHours,
+} from '../src/modules/appointments/availability.js';
 
 const tz = 'Europe/Istanbul';
 const hours = { opensAt: '09:00:00', closesAt: '11:00:00' };
@@ -89,5 +94,41 @@ describe('openingHours', () => {
     const special = { opensAt: '10:00', closesAt: '14:00' };
     expect(openingHours(weekly, special)).toEqual(special);
     expect(openingHours(null, special)).toEqual(special);
+  });
+});
+
+describe('appointmentsOutsideHours', () => {
+  // 2026-12-01 is a Tuesday (weekday 2), 2026-12-02 a Wednesday (weekday 3)
+  const appointment = (id: number, date: string, start: string, end: string) => ({
+    id,
+    start: DateTime.fromISO(`${date}T${start}`, { zone: tz }).toJSDate(),
+    end: DateTime.fromISO(`${date}T${end}`, { zone: tz }).toJSDate(),
+  });
+  const appointments = [
+    appointment(1, '2026-12-01', '09:00', '09:30'),
+    appointment(2, '2026-12-01', '10:30', '11:00'), // ends exactly at closing time
+    appointment(3, '2026-12-02', '10:45', '11:15'), // runs past closing time
+  ];
+
+  it('returns nothing when every appointment still fits', () => {
+    expect(appointmentsOutsideHours(appointments.slice(0, 2), tz, () => hours)).toEqual([]);
+  });
+
+  it('returns appointments that start or end outside the hours', () => {
+    expect(appointmentsOutsideHours(appointments, tz, () => hours)).toEqual([3]);
+    expect(appointmentsOutsideHours(appointments, tz, () => ({ opensAt: '09:15', closesAt: '11:00' }))).toEqual([1, 3]);
+  });
+
+  it('returns every appointment on a closed day', () => {
+    const closedOnTuesdays = (day: DateTime) => (day.weekday === 2 ? null : { opensAt: '09:00', closesAt: '12:00' });
+    expect(appointmentsOutsideHours(appointments, tz, closedOnTuesdays)).toEqual([1, 2]);
+  });
+
+  it('looks at the day in the business timezone', () => {
+    // 23:30 in Istanbul is still 2026-12-01 there, but already 2026-12-02 in Tokyo
+    const late = [appointment(4, '2026-12-01', '23:30', '23:45')];
+    const openOnTuesdayNights = (day: DateTime) => (day.weekday === 2 ? { opensAt: '20:00', closesAt: '23:59' } : null);
+    expect(appointmentsOutsideHours(late, tz, openOnTuesdayNights)).toEqual([]);
+    expect(appointmentsOutsideHours(late, 'Asia/Tokyo', openOnTuesdayNights)).toEqual([4]);
   });
 });

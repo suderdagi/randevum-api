@@ -16,6 +16,10 @@ export interface TimeRange {
   end: Date;
 }
 
+export interface AppointmentTime extends TimeRange {
+  id: number;
+}
+
 export const SLOT_STEP_MINUTES = 15;
 
 /** Customers can book at most this many days ahead. */
@@ -79,6 +83,28 @@ export function availableSlots(params: {
   }
 
   return slots;
+}
+
+/**
+ * Ids of the appointments that would no longer fit inside the opening hours of their day, e.g.
+ * after an owner shortens the hours or closes the day. `hoursOn` gives the hours of a calendar
+ * day in the business's timezone, or null when the business is closed that day.
+ */
+export function appointmentsOutsideHours(
+  appointments: AppointmentTime[],
+  timezone: string,
+  hoursOn: (day: DateTime) => WorkingDay | null
+): number[] {
+  return appointments
+    .filter((appointment) => {
+      const day = DateTime.fromJSDate(appointment.start, { zone: timezone });
+      const hours = hoursOn(day);
+      if (!hours) return true; // closed that day
+
+      const open = workingInterval(day.toISODate()!, timezone, hours);
+      return !open.engulfs(Interval.fromDateTimes(appointment.start, appointment.end));
+    })
+    .map((appointment) => appointment.id);
 }
 
 /** Checks that a requested start time is a valid slot start for that day. */

@@ -1,8 +1,14 @@
-import { DateTime, Interval } from 'luxon';
+import { DateTime } from 'luxon';
 import type { z } from 'zod';
 import { pool, withTransaction, type Queryable } from '../../db/pool.js';
 import { badRequest, conflict, notFound } from '../../lib/errors.js';
-import { openingHours, workingInterval, type WorkingDay } from '../appointments/availability.js';
+import {
+  appointmentsOutsideHours,
+  openingHours,
+  type AppointmentTime,
+  type WorkingDay,
+} from '../appointments/availability.js';
+import { lockForHoursChange } from '../businesses/business.locks.js';
 import { getOwnedBusiness } from '../businesses/business.service.js';
 import type { specialDaySchema, specialDaysQuery } from './special-day.schemas.js';
 
@@ -44,15 +50,6 @@ export async function loadOpeningHours(db: Queryable, businessId: number, day: D
   return { hours: openingHours(weekly, specialDay), specialDay };
 }
 
-/**
- * Locks the business row until the transaction ends. Bookings take a shared lock on the same
- * row (see createAppointment), so no booking can be made between checking a day's appointments
- * and changing its hours.
- */
-async function lockBusiness(db: Queryable, businessId: number) {
-  await db.query('SELECT 1 FROM businesses WHERE id = $1 FOR UPDATE', [businessId]);
-}
-
 function assertNotInPast(date: string, timezone: string) {
   if (date < DateTime.now().setZone(timezone).toISODate()!) {
     throw badRequest('Special days can only be changed for today or later');
@@ -71,7 +68,7 @@ async function assertNoAppointmentsOutside(
   hours: WorkingDay | null
 ) {
   const day = DateTime.fromISO(date, { zone: business.timezone });
-  const { rows } = await db.query<{ id: number; start: Date; end: Date }>(
+  const { rows } = await db.query<AppointmentTime>(
     `SELECT id, starts_at AS start, ends_at AS "end" FROM appointments
      WHERE business_id = $1 AND status IN ('pending', 'confirmed')
        AND starts_at >= $2 AND starts_at < $3
@@ -79,14 +76,12 @@ async function assertNoAppointmentsOutside(
     [business.id, day.toJSDate(), day.plus({ days: 1 }).toJSDate()]
   );
 
-  const open = hours ? workingInterval(date, business.timezone, hours) : null;
-  const outside = rows.filter((a) => !open || !open.engulfs(Interval.fromDateTimes(a.start, a.end)));
-
+  const outside = appointmentsOutsideHours(rows, business.timezone, () => hours);
   if (outside.length > 0) {
     throw conflict(
       'Some active appointments on this day are outside the new hours, cancel them first',
       'APPOINTMENTS_EXIST',
-      { appointmentIds: outside.map((a) => a.id) }
+      { appointmentIds: outside }
     );
   }
 }
@@ -119,7 +114,7 @@ export async function setSpecialDay(
   return withTransaction(async (client) => {
     const business = await getOwnedBusiness(client, businessId, ownerId);
     assertNotInPast(date, business.timezone);
-    await lockBusiness(client, businessId);
+    await lockForHoursChange(client, businessId);
 
     const hours = input.closed ? null : { opensAt: input.opensAt, closesAt: input.closesAt };
     await assertNoAppointmentsOutside(client, business, date, hours);
@@ -141,7 +136,7 @@ export async function deleteSpecialDay(businessId: number, ownerId: number, date
   await withTransaction(async (client) => {
     const business = await getOwnedBusiness(client, businessId, ownerId);
     assertNotInPast(date, business.timezone);
-    await lockBusiness(client, businessId);
+    await lockForHoursChange(client, businessId);
 
     if (!(await findSpecialDay(client, businessId, date))) throw notFound('Special day');
 
