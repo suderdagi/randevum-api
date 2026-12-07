@@ -9,8 +9,10 @@ REST API for booking appointments at small businesses such as barbers, beauty sa
 - **Two roles:** customers book appointments, owners manage businesses, services and working hours
 - **Availability:** free slots for a service on a given day, calculated from working hours and existing bookings; only slots that can really be booked are returned (in the future, at most 60 days ahead)
 - **Holidays and special hours:** owners can close on a given date (e.g. a bayram) or open with different hours (e.g. half day on arife); availability and booking follow these instead of the weekly hours
+- **Bookings are never stranded:** changing the weekly hours or a special day is refused while active appointments would end up outside the new hours
 - **No double bookings:** a PostgreSQL exclusion constraint guarantees that two bookings never overlap, even when requests arrive at the same moment
 - **Appointment lifecycle:** `pending → confirmed → completed`, or `cancelled`; customers can only cancel until the business's cancellation deadline
+- **Rescheduling:** customers and owners can move an appointment to another free time; if the new time is taken, the old one is kept. When a customer moves a confirmed appointment, it goes back to pending for the owner to confirm
 - **Auth:** short-lived access tokens (15 min) and refresh tokens with rotation and reuse detection
 - **Timezones:** each business has its own timezone; slots are correct across daylight saving changes
 - **Search:** filter businesses by city, category and text, with pagination
@@ -57,7 +59,12 @@ curl -X POST localhost:4000/api/v1/appointments \
 
 # Booking the same slot again returns 409 { "error": { "code": "SLOT_TAKEN", ... } }
 
-# 4. As the owner, close business 1 on New Year's Day
+# 4. Move it to another free time; the old time becomes free again
+curl -X POST localhost:4000/api/v1/appointments/1/reschedule \
+  -H "Authorization: Bearer $ACCESS_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"startsAt":"2026-12-01T14:30:00+03:00"}'
+
+# 5. As the owner, close business 1 on New Year's Day
 curl -X PUT localhost:4000/api/v1/businesses/1/special-days/2027-01-01 \
   -H "Authorization: Bearer $OWNER_TOKEN" -H 'Content-Type: application/json' \
   -d '{"closed":true,"note":"Yılbaşı"}'
@@ -85,6 +92,7 @@ curl -X PUT localhost:4000/api/v1/businesses/1/special-days/2027-01-01 \
 | POST | `/api/v1/appointments` | customer |
 | GET | `/api/v1/appointments/me?status=&upcoming=` | logged in |
 | PATCH | `/api/v1/appointments/:id/status` | customer or owner (different rules) |
+| POST | `/api/v1/appointments/:id/reschedule` | customer or owner (different rules) |
 
 Full request and response details are in [`docs/openapi.yaml`](docs/openapi.yaml) and at `/docs` while the server runs.
 
@@ -102,7 +110,7 @@ src/
 ├── server.ts                  # starts the HTTP server, graceful shutdown
 ├── config/env.ts              # validates environment variables on startup
 ├── db/
-│   ├── pool.ts                # pg pool + transaction helper
+│   ├── pool.ts                # pg pool + transaction helper (retries deadlocks)
 │   ├── migrate.ts             # tiny migration runner (schema_migrations table)
 │   ├── seed.ts
 │   └── migrations/            # 001_init.sql, 002_special_days.sql
@@ -110,7 +118,7 @@ src/
 ├── lib/                       # errors, validation, slugs, logger
 └── modules/
     ├── auth/                  # register, login, token rotation
-    ├── businesses/
+    ├── businesses/            # business.locks.ts: one change at a time per business
     ├── services/
     ├── special-days/          # holidays and one-off opening hours
     └── appointments/
@@ -133,7 +141,13 @@ EXCLUDE USING gist (business_id WITH =, tstzrange(starts_at, ends_at) WITH &&)
 
 PostgreSQL rejects any active appointment that overlaps another one of the same business. The error handler turns that into `409 SLOT_TAKEN`. A test fires five simultaneous requests for the same slot and checks that exactly one succeeds. Cancelled appointments are excluded from the constraint, so a cancelled slot can be booked again.
 
-**Special days can't hide existing bookings.** When an owner closes a day or shortens its hours, active appointments that would end up outside the new hours make the request fail with `409 APPOINTMENTS_EXIST` (their ids are in `details`). The owner has to cancel them first, so no customer is left with a booking on a closed day. Checking first and saving afterwards has the same race as booking: a customer could book between the two steps. So bookings take a shared lock on the business row (`FOR SHARE`) and changes to a day take an exclusive one (`FOR UPDATE`). Bookings still don't wait for each other, but a booking and a change for the same business run one after the other. A test sends both at the same moment and checks that only one of them succeeds.
+**Rescheduling is one UPDATE.** Moving an appointment updates its row instead of cancelling it and booking again. If the new time is taken, the exclusion constraint rejects the update, the transaction rolls back and the appointment keeps its old time, so a customer can't lose their slot by trying to move it. The constraint only compares the new time with the other appointments, so moving 10:00–10:30 to 10:15 works even though the two times overlap.
+
+**Changing opening hours can't hide existing bookings.** When an owner changes the weekly hours or a special day, active appointments that would end up outside the new hours make the request fail with `409 APPOINTMENTS_EXIST` (their ids are in `details`). The owner has to cancel them first, so no customer is left with a booking at a time the business is closed. Weekly hours skip dates that have a special day, because the special day's hours apply there.
+
+**One change at a time per business.** Checking first and saving afterwards has a race: a customer could book between the two steps. So everything that changes a business's calendar (booking, rescheduling, weekly hours, special days) first locks the business row with `SELECT ... FOR UPDATE`, and changes to the same business run one after the other. These transactions take a few milliseconds, so the waiting is not noticeable, and different businesses don't wait for each other. Tests send a booking and an hours change at the same moment and check that only one of them succeeds.
+
+The lock also fixed rare 500 errors. A stress run of 50 rounds of five simultaneous bookings for the same slot showed that the inserts could wait for each other inside PostgreSQL's exclusion constraint check (a deadlock, which PostgreSQL breaks by cancelling one transaction). With bookings taking turns, every round gave one `201` and four `409`s. As a safety net for rarer cases, such as an owner confirming an appointment while a customer books an overlapping time, `withTransaction` runs a transaction again when PostgreSQL cancels it because of a deadlock (at most 3 attempts).
 
 **Raw SQL instead of an ORM.** The queries here (range overlaps, `json_agg` for nested data, window functions for pagination counts) are easier to write and read in SQL. All values are passed as parameters; the few dynamic column names in `UPDATE` statements come from a fixed whitelist.
 
@@ -149,7 +163,7 @@ PostgreSQL rejects any active appointment that overlaps another one of the same 
 npm test
 ```
 
-48 tests: unit tests for slot calculation, opening hours, status transitions and slugs, a logging test (access tokens never appear in request logs), plus integration tests that run the real Express app against PostgreSQL with Supertest (auth, permissions, booking, special days, concurrency, cancellation rules). Tests use a separate database (`TEST_DATABASE_URL`, default `randevum_test`) that is reset before each run.
+69 tests: unit tests for slot calculation, opening hours, finding appointments outside new hours, status transitions and slugs, a logging test (access tokens never appear in request logs), transaction tests that cause a real deadlock and check the retry, plus integration tests that run the real Express app against PostgreSQL with Supertest (auth, permissions, booking, rescheduling, special days, working hours, concurrency, cancellation rules). Tests use a separate database (`TEST_DATABASE_URL`, default `randevum_test`) that is reset before each run.
 
 CI runs lint, type check, tests and build on every push.
 

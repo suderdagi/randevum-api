@@ -305,6 +305,10 @@ paths:
     put:
       tags: [Businesses]
       summary: Replace the weekly working hours (owner)
+      description: |
+        A weekday that is missing from the list is closed.
+        Fails with 409 `APPOINTMENTS_EXIST` if upcoming active appointments would end up outside the new hours;
+        their ids are in `details.appointmentIds`. Dates with a special day keep their own hours and are not checked.
       security: [{ bearerAuth: [] }]
       parameters: [{ $ref: '#/components/parameters/Id' }]
       requestBody:
@@ -315,6 +319,9 @@ paths:
               items: { $ref: '#/components/schemas/WorkingHour' }
       responses:
         '200': { description: Updated }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
 
   /businesses/{id}/special-days:
     get:
@@ -500,4 +507,41 @@ paths:
                 status: { type: string, enum: [confirmed, cancelled, completed] }
       responses:
         '200': { description: Updated }
+        '409': { $ref: '#/components/responses/Error' }
+
+  /appointments/{id}/reschedule:
+    post:
+      tags: [Appointments]
+      summary: Move an appointment to another time
+      description: |
+        The new time is checked like a new booking (in the future, at most 60 days ahead, on a 15 minute step,
+        inside that day's opening hours) and the appointment keeps its length.
+
+        Customer: own pending or confirmed appointments, until the business's cancellation deadline.
+        A confirmed appointment goes back to pending so the owner confirms the new time.
+
+        Owner: any pending or confirmed appointment of the business; the status stays the same.
+
+        If the new time is taken the response is 409 `SLOT_TAKEN` and the appointment keeps its old time.
+        Cancelled and completed appointments can't be moved (409 `NOT_ACTIVE`).
+      security: [{ bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [startsAt]
+              properties:
+                startsAt: { type: string, format: date-time, example: '2026-12-01T14:30:00+03:00' }
+      responses:
+        '200':
+          description: Moved
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Appointment' }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
         '409': { $ref: '#/components/responses/Error' }
