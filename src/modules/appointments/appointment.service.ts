@@ -1,19 +1,22 @@
 import { DateTime } from 'luxon';
 import type { z } from 'zod';
-import { pool, withTransaction } from '../../db/pool.js';
+import { pool, withTransaction, type Queryable } from '../../db/pool.js';
 import { badRequest, conflict, forbidden, notFound } from '../../lib/errors.js';
 import { toOffset } from '../../lib/validation.js';
 import { lockBusiness } from '../businesses/business.locks.js';
 import { getOwnedBusiness } from '../businesses/business.service.js';
 import { loadOpeningHours } from '../special-days/special-day.service.js';
 import { availableSlots, isWithinWorkingHours, MAX_DAYS_AHEAD } from './availability.js';
-import { canTransition } from './transitions.js';
+import { canTransition, type Actor } from './transitions.js';
 import type {
   AppointmentStatus,
   businessAppointmentsQuery,
   createAppointmentSchema,
   myAppointmentsQuery,
 } from './appointment.schemas.js';
+
+/** Statuses that hold a time slot (the same ones the appointments_no_overlap constraint covers) */
+const ACTIVE_STATUSES: AppointmentStatus[] = ['pending', 'confirmed'];
 
 const APPOINTMENT_COLUMNS = `
   a.id, a.business_id AS "businessId", a.service_id AS "serviceId", a.customer_id AS "customerId",
@@ -64,26 +67,39 @@ export async function getAvailability(businessId: number, serviceId: number, dat
   };
 }
 
-export async function createAppointment(customerId: number, input: z.infer<typeof createAppointmentSchema>) {
-  const service = await loadService(input.serviceId);
-  const start = DateTime.fromISO(input.startsAt).setZone(service.timezone);
+/** A new appointment time, booked or moved to, must be in the future and inside the booking window. */
+function assertBookableTime(start: DateTime) {
   const now = DateTime.now();
-
   if (start <= now) throw badRequest('Appointment time must be in the future');
   if (start > now.plus({ days: MAX_DAYS_AHEAD })) {
     throw badRequest(`Appointments can be booked at most ${MAX_DAYS_AHEAD} days ahead`);
   }
+}
+
+/**
+ * For the transaction that puts an appointment at `start`: checks that it is a valid slot in
+ * that day's opening hours (special days included). It locks the business first, so changes to
+ * its calendar take turns and the hours can't change until the transaction ends
+ * (see business.locks.ts).
+ */
+async function assertSlotIsOpen(db: Queryable, businessId: number, start: DateTime, durationMinutes: number) {
+  await lockBusiness(db, businessId);
+
+  const { hours } = await loadOpeningHours(db, businessId, start);
+  if (!isWithinWorkingHours(start, durationMinutes, hours)) {
+    throw badRequest('Selected time is outside working hours or not a valid slot', { code: 'INVALID_SLOT' });
+  }
+}
+
+export async function createAppointment(customerId: number, input: z.infer<typeof createAppointmentSchema>) {
+  const service = await loadService(input.serviceId);
+  const start = DateTime.fromISO(input.startsAt).setZone(service.timezone);
+  assertBookableTime(start);
 
   const end = start.plus({ minutes: service.durationMinutes });
 
   const id = await withTransaction(async (client) => {
-    // Changes to one business's calendar take turns (see business.locks.ts)
-    await lockBusiness(client, service.businessId);
-
-    const { hours } = await loadOpeningHours(client, service.businessId, start);
-    if (!isWithinWorkingHours(start, service.durationMinutes, hours)) {
-      throw badRequest('Selected time is outside working hours or not a valid slot', { code: 'INVALID_SLOT' });
-    }
+    await assertSlotIsOpen(client, service.businessId, start, service.durationMinutes);
 
     // Overlaps are rejected by the appointments_no_overlap constraint (mapped to 409 SLOT_TAKEN)
     const { rows } = await client.query<{ id: number }>(
@@ -172,39 +188,57 @@ export async function listBusinessAppointments(
   return rows;
 }
 
+interface LockedAppointment {
+  businessId: number;
+  status: AppointmentStatus;
+  customerId: number;
+  ownerId: number;
+  startsAt: Date;
+  durationMinutes: number;
+  timezone: string;
+  cancellationHours: number;
+}
+
+/**
+ * Loads an appointment with a row lock, so two changes to the same appointment can't interleave,
+ * and works out whether the user is its customer or the owner of the business. Anyone else gets
+ * 404, so they can't even tell that the appointment exists.
+ */
+async function lockAppointment(db: Queryable, appointmentId: number, userId: number) {
+  const { rows } = await db.query<LockedAppointment>(
+    `SELECT a.business_id AS "businessId", a.status, a.customer_id AS "customerId", b.owner_id AS "ownerId",
+            a.starts_at AS "startsAt", (extract(epoch FROM a.ends_at - a.starts_at) / 60)::int AS "durationMinutes",
+            b.timezone, b.cancellation_hours AS "cancellationHours"
+     FROM appointments a JOIN businesses b ON b.id = a.business_id
+     WHERE a.id = $1
+     FOR UPDATE OF a`,
+    [appointmentId]
+  );
+  const appointment = rows[0];
+  const actor: Actor | null =
+    appointment?.ownerId === userId ? 'owner' : appointment?.customerId === userId ? 'customer' : null;
+  if (!appointment || !actor) throw notFound('Appointment');
+
+  return { appointment, actor };
+}
+
+/** Customers can cancel or move an appointment only until the business's deadline. */
+function assertBeforeDeadline(appointment: LockedAppointment, action: 'cancelled' | 'rescheduled') {
+  const hoursLeft = DateTime.fromJSDate(appointment.startsAt).diffNow('hours').hours;
+  if (hoursLeft < appointment.cancellationHours) {
+    throw forbidden(`Appointments can be ${action} up to ${appointment.cancellationHours} hours before`);
+  }
+}
+
 export async function updateStatus(appointmentId: number, userId: number, to: AppointmentStatus) {
   await withTransaction(async (client) => {
-    // Row lock: two status changes on the same appointment can't interleave
-    const { rows } = await client.query<{
-      status: AppointmentStatus;
-      customerId: number;
-      ownerId: number;
-      startsAt: Date;
-      cancellationHours: number;
-    }>(
-      `SELECT a.status, a.customer_id AS "customerId", b.owner_id AS "ownerId",
-              a.starts_at AS "startsAt", b.cancellation_hours AS "cancellationHours"
-       FROM appointments a JOIN businesses b ON b.id = a.business_id
-       WHERE a.id = $1
-       FOR UPDATE OF a`,
-      [appointmentId]
-    );
-    const appointment = rows[0];
-    if (!appointment) throw notFound('Appointment');
-
-    const actor =
-      appointment.ownerId === userId ? 'owner' : appointment.customerId === userId ? 'customer' : null;
-    if (!actor) throw notFound('Appointment'); // don't reveal that it exists
+    const { appointment, actor } = await lockAppointment(client, appointmentId, userId);
 
     if (!canTransition(actor, appointment.status, to)) {
       throw conflict(`Cannot change status from ${appointment.status} to ${to}`, 'INVALID_TRANSITION');
     }
-
-    const startsAt = DateTime.fromJSDate(appointment.startsAt);
-    if (actor === 'customer' && startsAt.diffNow('hours').hours < appointment.cancellationHours) {
-      throw forbidden(`Appointments can be cancelled up to ${appointment.cancellationHours} hours before`);
-    }
-    if (to === 'completed' && startsAt > DateTime.now()) {
+    if (actor === 'customer') assertBeforeDeadline(appointment, 'cancelled');
+    if (to === 'completed' && DateTime.fromJSDate(appointment.startsAt) > DateTime.now()) {
       throw conflict('An appointment cannot be completed before it starts', 'INVALID_TRANSITION');
     }
 
@@ -212,6 +246,41 @@ export async function updateStatus(appointmentId: number, userId: number, to: Ap
       appointmentId,
       to,
     ]);
+  });
+
+  return getAppointment(appointmentId);
+}
+
+/**
+ * Moves an active appointment to a new start time; its length stays the same.
+ *
+ * This is one UPDATE in a transaction, not "cancel and book again": if the new time is taken,
+ * the appointments_no_overlap constraint rejects the UPDATE (409 SLOT_TAKEN), the transaction
+ * rolls back and the appointment keeps its old time. The constraint only compares the new time
+ * with the other active appointments, so moving 10:00 to 10:15 works although the times overlap.
+ */
+export async function rescheduleAppointment(appointmentId: number, userId: number, startsAt: string) {
+  await withTransaction(async (client) => {
+    const { appointment, actor } = await lockAppointment(client, appointmentId, userId);
+
+    if (!ACTIVE_STATUSES.includes(appointment.status)) {
+      throw conflict(`A ${appointment.status} appointment cannot be rescheduled`, 'NOT_ACTIVE');
+    }
+    if (actor === 'customer') assertBeforeDeadline(appointment, 'rescheduled');
+
+    const start = DateTime.fromISO(startsAt).setZone(appointment.timezone);
+    if (start.toMillis() === appointment.startsAt.getTime()) return; // already at that time
+
+    assertBookableTime(start);
+    await assertSlotIsOpen(client, appointment.businessId, start, appointment.durationMinutes);
+
+    // The owner has to confirm a time the customer picked; the owner's own changes stay as they are
+    const status = actor === 'customer' ? 'pending' : appointment.status;
+    const end = start.plus({ minutes: appointment.durationMinutes });
+    await client.query(
+      'UPDATE appointments SET starts_at = $2, ends_at = $3, status = $4, updated_at = now() WHERE id = $1',
+      [appointmentId, start.toJSDate(), end.toJSDate(), status]
+    );
   });
 
   return getAppointment(appointmentId);

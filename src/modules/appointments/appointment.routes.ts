@@ -1,7 +1,12 @@
 import { Router } from 'express';
 import { authenticate, currentUser, requireRole } from '../../middleware/auth.js';
 import { idParam, parse } from '../../lib/validation.js';
-import { createAppointmentSchema, myAppointmentsQuery, updateStatusSchema } from './appointment.schemas.js';
+import {
+  createAppointmentSchema,
+  myAppointmentsQuery,
+  rescheduleSchema,
+  updateStatusSchema,
+} from './appointment.schemas.js';
 import * as appointments from './appointment.service.js';
 
 export const appointmentRouter = Router();
@@ -23,4 +28,12 @@ appointmentRouter.patch('/:id/status', async (req, res) => {
   const { id } = parse(idParam, req.params);
   const { status } = parse(updateStatusSchema, req.body);
   res.json(await appointments.updateStatus(id, currentUser(req).id, status));
+});
+
+// Customers move their own appointments (until the cancellation deadline), owners any active
+// appointment of their business
+appointmentRouter.post('/:id/reschedule', async (req, res) => {
+  const { id } = parse(idParam, req.params);
+  const { startsAt } = parse(rescheduleSchema, req.body);
+  res.json(await appointments.rescheduleAppointment(id, currentUser(req).id, startsAt));
 });

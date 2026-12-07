@@ -16,6 +16,8 @@ export const createAppointmentSchema = z.object({
   note: z.string().trim().max(500).optional(),
 });
 
+export const rescheduleSchema = createAppointmentSchema.pick({ startsAt: true });
+
 export const updateStatusSchema = z.object({
   status: z.enum(['confirmed', 'cancelled', 'completed']),
 });

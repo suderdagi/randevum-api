@@ -1,6 +1,6 @@
 import type { AppointmentStatus } from './appointment.schemas.js';
 
-type Actor = 'owner' | 'customer';
+export type Actor = 'owner' | 'customer';
 
 /**
  * Which status changes are allowed, and by whom.
