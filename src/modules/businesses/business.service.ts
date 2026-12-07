@@ -1,9 +1,11 @@
 import { randomBytes } from 'node:crypto';
 import type { z } from 'zod';
 import { pool, withTransaction, type Queryable } from '../../db/pool.js';
-import { forbidden, notFound } from '../../lib/errors.js';
+import { conflict, forbidden, notFound } from '../../lib/errors.js';
 import { slugify } from '../../lib/slug.js';
 import { toOffset } from '../../lib/validation.js';
+import { appointmentsOutsideHours, type AppointmentTime } from '../appointments/availability.js';
+import { lockForHoursChange } from './business.locks.js';
 import type {
   createBusinessSchema,
   listBusinessesQuery,
@@ -95,9 +97,45 @@ export async function updateBusiness(businessId: number, ownerId: number, input:
   return getBusiness(businessId);
 }
 
+/**
+ * Refuses new weekly hours if upcoming active appointments would end up outside them, the same
+ * rule special days follow. A date with a special day keeps its own hours, so appointments on
+ * that date are not affected by the weekly hours.
+ */
+async function assertBookingsFitWeeklyHours(
+  db: Queryable,
+  business: { id: number; timezone: string },
+  hours: WorkingHoursInput
+) {
+  const { rows } = await db.query<AppointmentTime>(
+    `SELECT a.id, a.starts_at AS start, a.ends_at AS "end"
+     FROM appointments a
+     WHERE a.business_id = $1 AND a.status IN ('pending', 'confirmed') AND a.starts_at > now()
+       AND NOT EXISTS (
+         SELECT 1 FROM special_days sd
+         WHERE sd.business_id = a.business_id
+           AND sd.date = (a.starts_at AT TIME ZONE $2)::date -- the local date of the appointment
+       )
+     ORDER BY a.starts_at`,
+    [business.id, business.timezone]
+  );
+
+  const byWeekday = new Map(hours.map((day) => [day.weekday, day]));
+  const outside = appointmentsOutsideHours(rows, business.timezone, (day) => byWeekday.get(day.weekday) ?? null);
+  if (outside.length > 0) {
+    throw conflict(
+      'Some upcoming appointments are outside the new working hours, cancel them first',
+      'APPOINTMENTS_EXIST',
+      { appointmentIds: outside }
+    );
+  }
+}
+
 export async function setWorkingHours(businessId: number, ownerId: number, hours: WorkingHoursInput) {
   await withTransaction(async (client) => {
-    await getOwnedBusiness(client, businessId, ownerId);
+    const business = await getOwnedBusiness(client, businessId, ownerId);
+    await lockForHoursChange(client, businessId); // no booking can slip in until we commit
+    await assertBookingsFitWeeklyHours(client, business, hours);
     await replaceWorkingHours(client, businessId, hours);
   });
   return getBusiness(businessId);
